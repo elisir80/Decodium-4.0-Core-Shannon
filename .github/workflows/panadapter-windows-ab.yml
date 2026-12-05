@@ -1,0 +1,70 @@
+name: Panadapter shader Windows A/B
+
+on:
+  push:
+    branches:
+      - codex/panadapter-ab-windows
+
+permissions:
+  contents: read
+
+jobs:
+  warp:
+    name: Qt 6.11.0 Direct3D 11 WARP
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      BASELINE_COMMIT: f2cc187fc2051f14deef97ca444ed54a3cee9e8b
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Install official prebuilt Qt 6.11.0
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'panadapter-qt-6.11.0'
+          New-Item -ItemType Directory -Path $prefix | Out-Null
+          $repository = 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6110/qt6_6110_msvc2022_64'
+          $archives = @(
+            @{ Name = 'base'; Component = 'qt.qt6.6110.win64_msvc2022_64'; Archive = '6.11.0-0-202603180535qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z'; Sha256 = 'ba0e343cb8aa067f04d6f2e54a60d911660df0aac5cf9f096f1a8a98467f8614' },
+            @{ Name = 'shaders'; Component = 'qt.qt6.6110.addons.qtshadertools.win64_msvc2022_64'; Archive = '6.11.0-0-202603180535qtshadertools-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z'; Sha256 = 'c9063590af08df3fd0e8e8fd10f76b0705c4f2cb98bcef95eb60949b45f096d3' },
+            @{ Name = 'compiler'; Component = 'qt.qt6.6110.win64_msvc2022_64'; Archive = '6.11.0-0-202603180535d3dcompiler_47-x64.7z'; Sha256 = '4027cbf9a7ecc77432b6ba378b80f63c983c00a3b03dec3ea1399c5d63c6f6a3' }
+          )
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          foreach ($item in $archives) {
+            $archive = Join-Path $env:RUNNER_TEMP $item.Archive
+            curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 --output $archive "$repository/$($item.Component)/$($item.Archive)"
+            if ($LASTEXITCODE -ne 0) { throw "Qt archive download failed: $($item.Name)" }
+            if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $item.Sha256) {
+              throw "Qt archive checksum mismatch: $($item.Name)"
+            }
+            $target = if ($item.Name -eq 'compiler') { Join-Path $prefix 'bin' } else { $prefix }
+            & $sevenZip x -y "-o$target" $archive
+            if ($LASTEXITCODE -ne 0) { throw "Qt archive extraction failed: $($item.Name)" }
+          }
+          $version = & (Join-Path $prefix 'bin\qmake.exe') -query QT_VERSION
+          if ($LASTEXITCODE -ne 0 -or $version -ne '6.11.0') { throw "Unexpected Qt version: $version" }
+          "QT_PREFIX=$prefix" >> $env:GITHUB_ENV
+          (Join-Path $prefix 'bin') >> $env:GITHUB_PATH
+
+      - name: Build isolated shader A/B probe
+        shell: pwsh
+        run: |
+          $baseline = Join-Path $env:RUNNER_TEMP 'panadapter-baseline.comp'
+          $source = git show "${env:BASELINE_COMMIT}:shaders/panadapter_fft_direct.comp"
+          if ($LASTEXITCODE -ne 0 -or !$source) { throw "Cannot read baseline shader" }
+          $source | Set-Content -Encoding utf8NoBOM $baseline
+          $build = Join-Path $env:RUNNER_TEMP 'panadapter-ab'
+          cmake -S tests/tools/panadapter_shader_ab -B $build -G 'Visual Studio 17 2022' -A x64 "-DDECODIUM_BASELINE_SHADER=$baseline" "-DCMAKE_PREFIX_PATH=$env:QT_PREFIX"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run numerical AB with the D3D11 software renderer
+        shell: pwsh
+        run: |
+          Set-Location (Join-Path $env:RUNNER_TEMP 'panadapter-ab')
+          .\Release\panadapter_shader_ab.exe --software
+          exit $LASTEXITCODE
