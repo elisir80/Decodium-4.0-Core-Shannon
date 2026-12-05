@@ -186,27 +186,37 @@ int main(int argc, char** argv) try
     QCommandLineOption softwareOption(QStringLiteral("software"),
         QStringLiteral("Require a CPU renderer, such as WARP or Lavapipe."));
     options.addOption(softwareOption);
+#if defined(Q_OS_WIN)
+    QCommandLineOption d3d12Option(QStringLiteral("d3d12"),
+        QStringLiteral("Use Direct3D 12 instead of Direct3D 11."));
+    options.addOption(d3d12Option);
+#endif
     options.process(app);
     bool const softwareRequested = options.isSet(softwareOption);
 #if defined(Q_OS_MACOS)
     QRhiMetalInitParams init;
     auto const backend = QRhi::Metal;
+    QRhiInitParams* const params = &init;
 #elif defined(Q_OS_WIN)
-    QRhiD3D11InitParams init;
-    auto const backend = QRhi::D3D11;
+    QRhiD3D11InitParams init11;
+    QRhiD3D12InitParams init12;
+    bool const d3d12Requested = options.isSet(d3d12Option);
+    auto const backend = d3d12Requested ? QRhi::D3D12 : QRhi::D3D11;
+    QRhiInitParams* const params = d3d12Requested ? static_cast<QRhiInitParams*>(&init12) : &init11;
 #elif defined(Q_OS_LINUX) && QT_CONFIG(vulkan)
     QVulkanInstance vk;
     require(vk.create(), "Vulkan unavailable");
     QRhiVulkanInitParams init;
     init.inst = &vk;
     auto const backend = QRhi::Vulkan;
+    QRhiInitParams* const params = &init;
 #else
 #error "This probe requires Qt RHI Metal, D3D11 or Vulkan"
 #endif
     QRhi::Flags flags = QRhi::EnableTimestamps;
     if (softwareRequested)
         flags |= QRhi::PreferSoftwareRenderer;
-    std::unique_ptr<QRhi> rhi(QRhi::create(backend, &init, flags));
+    std::unique_ptr<QRhi> rhi(QRhi::create(backend, params, flags));
     require(bool(rhi), "QRhi backend unavailable");
     QRhiDriverInfo const driver = rhi->driverInfo();
     bool const software = driver.deviceType == QRhiDriverInfo::CpuDevice;

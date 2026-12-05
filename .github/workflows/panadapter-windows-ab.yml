@@ -4,13 +4,17 @@ on:
   push:
     branches:
       - codex/panadapter-ab-windows
+    paths:
+      - .github/workflows/panadapter-windows-ab.yml
+      - shaders/panadapter_fft_direct.comp
+      - tests/tools/panadapter_shader_ab/**
 
 permissions:
   contents: read
 
 jobs:
   warp:
-    name: Qt 6.11.0 Direct3D 11 WARP
+    name: Qt 6.11.0 Direct3D WARP
     runs-on: windows-2022
     timeout-minutes: 20
     env:
@@ -67,4 +71,11 @@ jobs:
         run: |
           Set-Location (Join-Path $env:RUNNER_TEMP 'panadapter-ab')
           .\Release\panadapter_shader_ab.exe --software
+          exit $LASTEXITCODE
+
+      - name: Run numerical AB with the D3D12 software renderer
+        shell: pwsh
+        run: |
+          Set-Location (Join-Path $env:RUNNER_TEMP 'panadapter-ab')
+          .\Release\panadapter_shader_ab.exe --d3d12 --software
           exit $LASTEXITCODE
