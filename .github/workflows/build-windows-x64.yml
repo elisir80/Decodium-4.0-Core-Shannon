@@ -11,6 +11,10 @@ on:
         description: Optional existing release tag to build and publish (for example v1.0.495)
         required: false
         type: string
+      panadapter_kit_run:
+        description: Optional workflow run ID of a verified panadapter A/B kit
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -26,11 +30,12 @@ env:
   OPENSSL3_ROOT: ".ci/openssl3-mingw64"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.panadapter_kit_run && format('-panadapter-{0}', inputs.panadapter_kit_run) || '' }}
   cancel-in-progress: true
 
 jobs:
   build-windows-x64:
+    if: github.event_name != 'workflow_dispatch' || inputs.panadapter_kit_run == ''
     runs-on: windows-2022
     timeout-minutes: 240
 
@@ -739,3 +744,141 @@ jobs:
           foreach ($asset in $assets) {
             gh release upload $tag $asset.FullName --repo $repo --clobber
           }
+
+  panadapter-hosted-ab:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/panadapter-ab-windows' && inputs.panadapter_kit_run != '' && inputs.release_tag == ''
+    name: Panadapter A/B (${{ matrix.mode }})
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [warp, warp-colored, software]
+    env:
+      KIT_RUN: ${{ inputs.panadapter_kit_run }}
+      KIT_BASELINE: f2cc187fc2051f14deef97ca444ed54a3cee9e8b
+      KIT_CANDIDATE: bf5b211b20324d5670186b961eee221f00c0c1a6
+      RENDER_MODE: ${{ matrix.mode }}
+    steps:
+      - name: Verify the producer workflow run
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Path render-results | Out-Null
+          @("Image=$env:ImageOS $env:ImageVersion",
+            "SessionId=$((Get-Process -Id $PID).SessionId)") | Set-Content render-results/host.txt
+          if ($env:KIT_RUN -notmatch '^[1-9][0-9]*$') { throw 'Expected a numeric kit run ID' }
+          $metadata = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:KIT_RUN"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read kit producer metadata' }
+          $metadata | Set-Content -Encoding utf8 render-results/producer.json
+          $producer = $metadata | ConvertFrom-Json
+          if ($producer.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or
+              $producer.head_branch -ne 'codex/panadapter-ab-windows' -or
+              $producer.head_sha -ne $env:KIT_CANDIDATE -or
+              $producer.path -ne '.github/workflows/build-windows-x64.yml' -or
+              $producer.event -ne 'workflow_dispatch' -or $producer.conclusion -ne 'success') {
+            throw 'The kit producer is not the successful, pinned workflow run on the test branch'
+          }
+
+      - name: Download the paired portable kit
+        uses: actions/download-artifact@v5
+        with:
+          name: decodium-panadapter-windows-ab
+          path: kit
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.panadapter_kit_run }}
+
+      - name: Verify paired source revisions and executable hashes
+        shell: pwsh
+        working-directory: kit
+        run: |
+          $expected = "baseline=$env:KIT_BASELINE`ncandidate=$env:KIT_CANDIDATE"
+          if (((Get-Content source-revisions.txt) -join "`n") -cne $expected) {
+            throw 'The kit source revisions differ from the pinned pair'
+          }
+          $hashes = Get-Content SHA256SUMS
+          $paths = @('app/decodium-baseline.exe', 'app/decodium.exe')
+          if ($hashes.Count -ne $paths.Count) { throw 'Expected exactly two executable hashes' }
+          for ($i = 0; $i -lt $paths.Count; $i++) {
+            $actual = (Get-FileHash -Algorithm SHA256 $paths[$i]).Hash.ToLowerInvariant()
+            if ($hashes[$i] -cne "$actual  $($paths[$i])" -and $hashes[$i] -cne "$actual *$($paths[$i])") {
+              throw "Hash mismatch for $($paths[$i])"
+            }
+          }
+          Copy-Item source-revisions.txt, SHA256SUMS ../render-results/
+
+      - name: Run visual comparison and timed A/B on the hosted runner
+        shell: pwsh
+        working-directory: kit
+        run: |
+          @'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          mode = os.environ["RENDER_MODE"]
+          renderer = "warp" if mode == "warp-colored" else mode
+          flags = ["--graphics", renderer, "--input", "spectrum"]
+          if mode == "warp-colored":
+              flags.append("--colored")
+          offscreen_plugins = (Path("app/platforms/qoffscreen.dll"), Path("app/plugins/platforms/qoffscreen.dll"))
+          if renderer == "software" and any(plugin.is_file() for plugin in offscreen_plugins):
+              flags.append("--offscreen")
+
+          suite = Path("../render-results").resolve()
+          binaries = {"A": "app/decodium-baseline.exe", "B": "app/decodium.exe"}
+          failures = []
+          measurements = {}
+          active_renderer = None
+          for label, variant in (("capture-a", "A"), ("capture-b", "B"),
+                                 ("timing-a1", "A"), ("timing-b1", "B"),
+                                 ("timing-b2", "B"), ("timing-a2", "A")):
+              output = suite / label
+              command = [sys.executable, "tests/tools/panadapter_render_lab.py",
+                         "--binary", binaries[variant], "--output", str(output), *flags]
+              capture = label.startswith("capture-")
+              if capture:
+                  command.extend(("--capture", "--wrap"))
+                  if variant == "B" and "capture-a" in measurements:
+                      command.extend(("--reference", str(suite / "capture-a" / "result.json")))
+              else:
+                  command.extend(("--seconds", "66"))
+              print(f"=== {mode}: {label} ===", flush=True)
+              if subprocess.run(command).returncode:
+                  failures.append(label)
+                  continue
+              result = json.loads((output / "result.json").read_text(encoding="utf-8"))
+              identity = result["graphicsApi"], result["windowsAdapter"], result["offscreen"]
+              if active_renderer is None:
+                  active_renderer = identity
+              if identity != active_renderer:
+                  failures.append(f"{label}: renderer changed between runs")
+              if not capture and not any("[PANMETRIC] qsg_frame " in line for line in result["metrics"]):
+                  failures.append(f"{label}: no Qt frame cadence telemetry")
+              measurements[label] = result
+
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              summary.write(f"### {mode} on the hosted Windows Server 2022 runner\n\n")
+              summary.write("| Run | Input frames | CPU (s) | Peak working set (MiB) |\n")
+              summary.write("| --- | ---: | ---: | ---: |\n")
+              for name, result in measurements.items():
+                  process = result["process"]
+                  summary.write(f"| {name} | {result['inputFrames']} | {process['cpu_seconds']:.2f} | "
+                                f"{process['peak_rss_bytes'] / 2**20:.1f} |\n")
+          if failures:
+              sys.exit("Failed Windows hosted comparisons: " + ", ".join(failures))
+          '@ | python -
+          exit $LASTEXITCODE
+
+      - name: Upload hosted graphics evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: panadapter-hosted-ab-${{ matrix.mode }}
+          path: render-results
+          if-no-files-found: warn
